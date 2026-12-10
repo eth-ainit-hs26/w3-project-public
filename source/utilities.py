@@ -309,60 +309,24 @@ def convert_tour_to_routes(nodes: torch.LongTensor) -> List[List[int]]:
     return routes
 
 # ================================================================
-# Mixed precision (AMP) settings
+# Device setup
 # ================================================================
-from dataclasses import dataclass
-
-
-@dataclass(frozen=True)
-class AmpConfig:
-    '''Automatic mixed precision (AMP) settings for one device (see get_amp_config).'''
-    device_type: str        # 'cuda', 'mps' or 'cpu'
-    dtype: torch.dtype      # low-precision dtype used inside autocast
-    enabled: bool           # whether autocast is used at all
-    use_grad_scaler: bool   # float16 needs loss scaling to avoid underflowing gradients; bfloat16 does not
-
-    def autocast(self):
-        '''Context manager that runs the enclosed forward computation in mixed precision.'''
-        return torch.amp.autocast(device_type=self.device_type, dtype=self.dtype, enabled=self.enabled)
-
-
-def get_amp_config(device) -> AmpConfig:
-    '''Chooses the mixed precision settings for `device` based on what the hardware supports natively.
-
-    Supported Colab GPUs (compute capability = torch.cuda.get_device_capability()):
-        - T4  (7.5, Turing):                  float16 Tensor Cores, no native bfloat16 -> float16 + GradScaler
-        - A100 (8.0, Ampere), L4 (8.9, Ada):  native bfloat16 -> bfloat16, no GradScaler needed (same range as float32)
-    The GPU is detected by its compute capability instead of its name.
-    Note: the Colab G4 GPU (RTX PRO 6000, Blackwell) is not supported by the pinned PyTorch version.
-    '''
+def setup_device(device):
+    '''Call once after choosing the device. On a CUDA GPU, checks that the installed PyTorch supports it,
+    enables TensorFloat-32 (TF32) for float32 matrix multiplications on Ampere or newer GPUs (A100, L4),
+    and prints the GPU. TF32 uses the Tensor Cores for float32 matrix multiplications at slightly reduced
+    precision; it is not available on the T4 (Turing).
+    Note: the Colab G4 GPU (RTX PRO 6000, Blackwell) is not supported by the pinned PyTorch version.'''
     device_type = torch.device(device).type
     if device_type == 'cuda':
-        major, _ = torch.cuda.get_device_capability(device)
-        if major >= 8: # Ampere or newer
-            return AmpConfig('cuda', torch.bfloat16, enabled=True, use_grad_scaler=False)
-        return AmpConfig('cuda', torch.float16, enabled=True, use_grad_scaler=True)
-    if device_type == 'mps':
-        return AmpConfig('mps', torch.float16, enabled=True, use_grad_scaler=False)
-    return AmpConfig(device_type, torch.float32, enabled=False, use_grad_scaler=False) # CPU: plain float32
-
-
-def setup_mixed_precision(device) -> AmpConfig:
-    '''Call once after choosing the device. Enables TensorFloat-32 for the remaining float32 matrix
-    multiplications on Ampere or newer GPUs and prints the chosen mixed precision settings.'''
-    amp = get_amp_config(device)
-    if amp.device_type == 'cuda':
         major, minor = torch.cuda.get_device_capability(device)
-        if major >= 8:
+        if major >= 8: # Ampere or newer
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
         arch_list = torch.cuda.get_arch_list()
         if f"sm_{major}{minor}" not in arch_list and f"sm_{major}0" not in arch_list:
             print(f"⚠️ This GPU (sm_{major}{minor}) is not supported by the installed PyTorch {torch.__version__} "
                   f"(supported: {arch_list}). Please switch to a T4, L4 or A100 runtime.")
-        print(f"⚡ GPU: {torch.cuda.get_device_name(device)} (compute capability {major}.{minor}) | "
-              f"AMP dtype: {str(amp.dtype).replace('torch.', '')} | GradScaler: {amp.use_grad_scaler} | "
-              f"TF32: {major >= 8}")
+        print(f"⚡ GPU: {torch.cuda.get_device_name(device)} (compute capability {major}.{minor}) | TF32: {major >= 8}")
     else:
-        print(f"⚡ Device: {amp.device_type} | AMP enabled: {amp.enabled} | AMP dtype: {str(amp.dtype).replace('torch.', '')}")
-    return amp
+        print(f"⚡ Device: {device_type}")

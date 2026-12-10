@@ -287,7 +287,8 @@ def test_group_state(GROUP_STATE, DEVICE):
         results.append(_safe(
             f"move_to[{nm}]: remaining_capacity decreased by demand, refilled at depot",
             "Subtract the selected demand from self.remaining_capacity, then set "
-            "it to vehicle_capacity wherever at_depot.",
+            "it to vehicle_capacity wherever at_depot, e.g. with "
+            "`torch.where(self.at_depot, self.vehicle_capacity, self.remaining_capacity)`.",
             lambda s=scn: torch.equal(
                 _run_move(s).remaining_capacity,
                 torch.tensor(s["remaining"], dtype=torch.long, device=DEVICE),
@@ -295,9 +296,10 @@ def test_group_state(GROUP_STATE, DEVICE):
         ))
         results.append(_safe(
             f"move_to[{nm}]: ninf_mask masks visited + over-capacity nodes",
-            "Set ninf_mask from the visited flags, plus -np.inf where demand "
-            "exceeds remaining capacity (a node whose demand equals capacity "
-            "stays reachable).",
+            "Set ninf_mask from the visited flags, plus -inf where demand "
+            "exceeds remaining capacity, e.g. with "
+            "`self.ninf_mask.masked_fill(demand_too_large, -float('inf'))` "
+            "(a node whose demand equals capacity stays reachable).",
             lambda s=scn: torch.equal(
                 _run_move(s).ninf_mask,
                 torch.tensor(s["mask"], device=DEVICE),

@@ -39,6 +39,7 @@ from pyproj import Transformer
 import shapely.geometry as sg
 from shapely.ops import substring
 import html
+import os
 import branca
 import matplotlib.pyplot as plt
 from IPython.display import display, HTML
@@ -494,6 +495,7 @@ def visualize_cvrp_solution(G_utm: nx.MultiDiGraph,
 
 
     if fname is not None:
+        os.makedirs('visualizations', exist_ok=True)
         m.save('visualizations/' + fname)
         print(f"Map visualization saved to visualizations/{fname}.\nOpen this file in a web browser to interact with the map.")
 
@@ -666,6 +668,7 @@ def visualize_two_cvrp_solutions(G_utm: nx.Graph,
 
     # 5. Optionally also save it to a file
     if fname is not None:
+        os.makedirs('visualizations', exist_ok=True)
         with open(f'visualizations/{fname}', "w", encoding="utf-8") as f:
             f.write(split_screen_html)
         print(f"Dual-view comparison map also saved to visualizations/{fname}.")
@@ -677,14 +680,6 @@ def _embed_html(page: str, height: int = 620) -> HTML:
     srcdoc = html.escape(page)
     return HTML(f'<div><iframe srcdoc="{srcdoc}" width="100%" height="{height}" '
                 f'style="border:1px solid #ddd;border-radius:8px"></iframe></div>')
-
-def show_saved_map(fname: str, height: int = 620):
-    """
-    Returns a map saved in the visualizations folder (e.g. by visualize_two_cvrp_solutions with fname=...)
-    as an HTML object, so that it can be shown inside the notebook with display(...).
-    """
-    with open(f'visualizations/{fname}', encoding="utf-8") as f:
-        return _embed_html(f.read(), height)
 
 # ================================================================
 

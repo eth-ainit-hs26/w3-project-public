@@ -31,7 +31,7 @@ from tqdm import tqdm
 import time
 from IPython.core.debugger import set_trace # for debugging
 
-from source.utilities import Average_Meter, get_amp_config
+from source.utilities import Average_Meter
 from source.cvrp import DATALOADER, GROUP_ENVIRONMENT, compute_batched_features
 from source.grouped_actor import ACTOR
 DEVICE = None # to be set in the notebook before using
@@ -63,9 +63,10 @@ def EVAL(grouped_actor: ACTOR,
                              batch_size=TEST_BATCH_SIZE,
                              problem_sizes_mean=problem_sizes_mean,
                              problem_sizes_std=problem_sizes_std,
-                             rng=rng)
+                             rng=rng,
+                             device=device) # generate the instances directly on the device
 
-    with torch.no_grad(), get_amp_config(device).autocast(): # mixed precision inference on GPU
+    with torch.no_grad():
         for demands, cost_matrix in test_loader:
             # demands.shape = (batch, problem+1, 1)
             # cost_matrix.shape = (batch, problem+1, problem+1)
@@ -93,7 +94,7 @@ def EVAL(grouped_actor: ACTOR,
                 # shape = (batch, group, problem+1)
                 action = action_probs.argmax(dim=2)
                 # shape = (batch, group)
-                action[group_state.finished] = 0  # stay at depot, if you are finished
+                action = action.masked_fill(group_state.finished, 0)  # stay at depot, if you are finished
                 group_state, reward, done = env.step(action)
 
             max_reward, _ = reward.max(dim=1)
@@ -127,7 +128,7 @@ def evaluate_actor(grouped_actor: ACTOR, dataloader, generator):
     device = grouped_actor.device
     grouped_actor.eval() # set the actor to evaluation mode
 
-    with torch.no_grad(), get_amp_config(device).autocast(): # mixed precision inference on GPU
+    with torch.no_grad():
         for demands, cost_matrix in tqdm(dataloader, desc="Evaluating POMO Actor"):
             start_time = time.time()
             batch_s = demands.size(0) # batch size

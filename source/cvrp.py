@@ -43,7 +43,8 @@ def CVRP_DATA_LOADER(
     problem_sizes_mean: Optional[Union[List[NumberType], NumberType]] = None, 
     problem_sizes_std: Optional[Union[List[NumberType], NumberType]] = None, 
     return_edges: bool = False,
-    rng: Optional[np.random.Generator] = None
+    rng: Optional[np.random.Generator] = None,
+    device: Optional[Union[str, torch.device]] = None
 ):
     '''
     Dataloader that generates random CVRP instances on-the-fly.
@@ -58,6 +59,9 @@ def CVRP_DATA_LOADER(
         problem_sizes_std: the stds of problem size per batch; if None, set to 0
         return_edges: whether to return the raw edge indices and interpolation factors
         rng: an optional numpy random generator for reproducibility; if None, use the generator from CVRPGenerator
+        device: if given (e.g. 'cuda'), the instances are generated batch by batch directly on this device
+            (see CVRP_Device_Loader) instead of all up front with numpy on the CPU; the batches are then
+            already on the device. If None, the CPU data loader below is used.
      '''
     n_batches = int(np.ceil(num_sample / batch_size))
     
@@ -77,6 +81,17 @@ def CVRP_DATA_LOADER(
     
     assert np.all(np.array(problem_sizes_std) >= 0), "problem_sizes_std must be nonnegative"
 
+    if device is not None:
+        return CVRP_Device_Loader(
+            generator=generator,
+            num_sample=num_sample,
+            batch_size=batch_size,
+            problem_sizes_mean=problem_sizes_mean,
+            problem_sizes_std=problem_sizes_std,
+            return_edges=return_edges,
+            rng=rng,
+            device=device
+        )
     
     dataset = CVRP_Dataset(
         generator=generator,
@@ -98,6 +113,67 @@ def CVRP_DATA_LOADER(
     )
     return data_loader
 
+
+
+class CVRP_Device_Loader:
+    '''Generates random CVRP instances batch by batch directly on `device` (e.g. the GPU).
+
+    Compared to CVRP_Dataset + DataLoader, this
+      - builds the cost matrices on the device (CVRPGenerator.sample_batch_on_device), which is much
+        faster than numpy on the CPU and runs asynchronously while the GPU is still training on the
+        previous batch,
+      - generates each batch only when it is needed, so the whole epoch never has to be held in memory,
+      - skips the per-sample __getitem__ and collate_fn round trip.
+    It draws the same random numbers in the same order as CVRP_Dataset, so the same rng seed gives
+    the same instances (up to float rounding on MPS).
+
+    Yields (demands, cost_matrix) or (demands, cost_matrix, edge_idx, t) like the CPU data loader:
+        demands: LongTensor (batch, problem+1, 1); cost_matrix: FloatTensor (batch, problem+1, problem+1)
+    The data is generated while iterating, so the loader can be iterated only once.
+    '''
+    def __init__(self,
+                 generator: CVRPGenerator,
+                 num_sample: int,
+                 batch_size: int,
+                 problem_sizes_mean: List[NumberType],
+                 problem_sizes_std: List[NumberType],
+                 return_edges: bool = False,
+                 rng: Optional[np.random.Generator] = None,
+                 device: Union[str, torch.device] = 'cuda'):
+        self.generator = generator
+        self.num_sample = num_sample
+        self.batch_size = batch_size
+        self.num_batches = int(np.ceil(num_sample / batch_size))
+        self.return_edges = return_edges
+        self.device = torch.device(device)
+        self.rng = generator.rng if rng is None else rng
+        self.generator.rng = self.rng # Set the generator's random number generator to ensure reproducibility
+        self._used = False
+
+        # Problem sizes per batch are drawn up front, as in CVRP_Dataset
+        self.problem_size_list = np.round(self.rng.normal(problem_sizes_mean, problem_sizes_std))
+        self.problem_size_list = np.clip(self.problem_size_list, MIN_NUM_CUSTOMERS, MAX_NUM_CUSTOMERS).astype(int)
+
+    def __len__(self):
+        return self.num_batches # number of batches, as len() of a torch DataLoader
+
+    def __iter__(self):
+        if self._used:
+            raise RuntimeError("CVRP_Device_Loader generates its data while iterating and can be iterated only once; "
+                               "create a new data loader instead.")
+        self._used = True
+        for batch_idx in range(self.num_batches):
+            # The last batch is smaller if num_sample is not a multiple of batch_size (as with DataLoader)
+            n = min(self.batch_size, self.num_sample - batch_idx * self.batch_size)
+            num_locations = self.problem_size_list[batch_idx] + 1 # 1 depot + customers
+            # CVRP_Dataset always samples a full batch; do the same to keep the rng stream identical
+            edge_idx, ts, demands, cost_matrices = self.generator.sample_batch_on_device(
+                batch_size=self.batch_size, num_locations=num_locations, device=self.device)
+            edge_idx, ts, demands, cost_matrices = edge_idx[:n], ts[:n], demands[:n], cost_matrices[:n]
+            if self.return_edges:
+                yield demands[:, :, None], cost_matrices, edge_idx, ts
+            else:
+                yield demands[:, :, None], cost_matrices
 
 
 class CVRP_Dataset(Dataset):

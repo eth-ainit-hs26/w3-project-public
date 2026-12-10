@@ -10,7 +10,6 @@ seed. They need neither the Zurich road network nor a trained model:
     plot_preprocessing_toy    Section 2.1      toy road graph, customers on edges, cheapest path
     plot_node_features        Section 3.1      the 13 node features as a heatmap + map
     plot_actor_dataflow       Sections 3.2/3.3 data flow from instance to action
-    plot_masking_step         Section 3.3      action probabilities at one step, with masking
 
 Result figures only change how existing results are shown:
     plot_baseline_scaling     Section 2.3      OR-Tools cost and solving time vs. problem size
@@ -536,75 +535,6 @@ def plot_actor_dataflow():
                 ha="center", va="center", fontsize=8.5, color=INK_2)
 
         fig.tight_layout()
-        _finish(fig)
-
-
-# --------------------------------------------------------------------------- #
-# Section 3.3: masking at one decoding step
-# --------------------------------------------------------------------------- #
-def plot_masking_step(seed=0):
-    """Action probabilities at one decoding step of the toy instance. Masked nodes (already visited,
-    or demand larger than the remaining capacity) are grey and get probability 0.
-    The scores are toy values (closer nodes score higher), not the output of a trained model."""
-    tour_so_far = [0, 1, 2]
-    current = tour_so_far[-1]
-    remaining = TOY_CAPACITY - int(TOY_DEMAND[tour_so_far].sum())
-    n = len(TOY_XY)
-    nodes = np.arange(n)
-
-    visited = np.isin(nodes, tour_so_far[1:])                 # the depot may be visited again
-    too_large = (TOY_DEMAND > remaining) & ~visited
-    masked = visited | too_large
-
-    rng = np.random.default_rng(seed)
-    scores = -_toy_distance()[current] / 22 + 0.25 * rng.standard_normal(n)
-    softmax = lambda s: np.exp(s - s.max()) / np.exp(s - s.max()).sum()
-    prob_unmasked = softmax(scores)                           # what the decoder would output without a mask
-    prob = softmax(np.where(masked, -np.inf, scores))         # with the mask: infeasible nodes get 0
-
-    with _style():
-        fig, (ax_map, ax) = plt.subplots(1, 2, figsize=(14.5, 4.9), gridspec_kw={"width_ratios": [1, 1.55]})
-
-        # ---- left: the state on the map ----------------------------------------------
-        face = [MASKED if masked[i] else "#cde2fb" for i in nodes]
-        edge = [MUTED if masked[i] else BLUE for i in nodes]
-        _draw_toy_nodes(ax_map, face=face, edge=edge)
-        for a, b in zip(tour_so_far[:-1], tour_so_far[1:]):
-            _draw_leg(ax_map, a, b, INK_2)
-        ax_map.scatter(*TOY_XY[current], s=150 + 62 * TOY_DEMAND[current] + 260, facecolors="none",
-                       edgecolors=INK, linewidths=2, zorder=3)
-        ax_map.annotate("vehicle is here", TOY_XY[current], textcoords="offset points", xytext=(0, 26),
-                        ha="center", fontsize=9, fontweight="bold")
-        ax_map.set_title(f"State: tour so far {tour_so_far}")
-        ax_map.text(0.0, -0.04, f"remaining capacity = {TOY_CAPACITY} − {TOY_DEMAND[1]} − {TOY_DEMAND[2]} = {remaining}\n"
-                                "blue = feasible next node · grey = masked",
-                    transform=ax_map.transAxes, fontsize=9, color=INK_2, va="top")
-
-        # ---- right: probabilities ------------------------------------------------------
-        width = 0.55
-        ax.bar(nodes[~masked], prob[~masked], width=width, color=BLUE,
-               label="feasible: probability of being chosen next")
-        ax.bar(nodes[masked], prob_unmasked[masked], width=width, color=MASKED, hatch="///", edgecolor="white",
-               linewidth=0, label="masked: what the score alone would give, set to 0 by the mask")
-        for i in nodes:
-            if masked[i]:
-                reason = "already visited" if visited[i] else f"demand {TOY_DEMAND[i]} > {remaining}"
-                ax.text(i, prob_unmasked[i] + 0.008, f"→ 0\n{reason}", ha="center", va="bottom",
-                        fontsize=8.5, color=INK_2)
-            else:
-                ax.text(i, prob[i] + 0.008, f"{prob[i]:.2f}", ha="center", va="bottom", fontsize=9)
-        labels = ["0\n(depot)"] + [f"{i}\nd={TOY_DEMAND[i]}" for i in nodes[1:]]
-        ax.set_xticks(nodes, labels)
-        ax.tick_params(axis="x", length=0)
-        ax.set_xlabel("next node")
-        ax.set_ylabel("probability")
-        ax.set_ylim(0, max(prob.max(), prob_unmasked[masked].max()) * 1.32)
-        ax.yaxis.grid(True)
-        ax.legend(loc="upper right")
-        ax.set_title("Action probabilities at this step")
-
-        fig.tight_layout(w_pad=3.0)
-        fig.subplots_adjust(bottom=0.2)
         _finish(fig)
 
 

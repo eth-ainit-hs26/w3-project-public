@@ -26,6 +26,7 @@ THE SOFTWARE.
 """
 
 import numpy as np
+import torch
 from .parameters import MAX_DEMAND
 import networkx as nx
 
@@ -54,6 +55,9 @@ class CVRPGenerator:
             self.u_x[i], self.u_y[i] = G.nodes[u]['x'], G.nodes[u]['y']
             self.v_x[i], self.v_y[i] = G.nodes[v]['x'], G.nodes[v]['y']
             self.edge_costs[i] = d['fuel']
+
+        # Torch copies of the lookup tables per device, created on first use (see sample_batch_on_device)
+        self._device_tables = {}
     
     
     def compute_interpolated_coordinates(self, edge_indices: np.ndarray, t: np.ndarray):
@@ -172,5 +176,73 @@ class CVRPGenerator:
         demands = self.rng.integers(1, self.max_demand + 1, size=(batch_size, num_locations))
         demands[:, 0] = 0 # depot has zero demand
 
-        return edge_indices, ts, demands, cost_matrices 
+        return edge_indices, ts, demands, cost_matrices
+
+    def _tables_on(self, device: torch.device):
+        '''Returns the lookup tables (APSP matrix and edge arrays) as torch tensors on `device`.
+        They are copied to the device once and cached, so later calls cost nothing.
+        float64 is used where the device supports it, so the results match sample_batch exactly;
+        MPS (Apple Silicon) has no float64, so float32 is used there.'''
+        key = str(device)
+        if not hasattr(self, '_device_tables'): # generator created by an older version of this class
+            self._device_tables = {}
+        if key not in self._device_tables:
+            dtype = torch.float32 if device.type == 'mps' else torch.float64
+            self._device_tables[key] = {
+                'dtype': dtype,
+                'apsp': torch.as_tensor(self.apsp_matrix, dtype=dtype, device=device),
+                'u_idx': torch.as_tensor(self.u_idx, dtype=torch.long, device=device),
+                'v_idx': torch.as_tensor(self.v_idx, dtype=torch.long, device=device),
+                'edge_costs': torch.as_tensor(self.edge_costs, dtype=dtype, device=device),
+            }
+        return self._device_tables[key]
+
+    def sample_batch_on_device(self, batch_size: int, num_locations: int, device):
+        """
+        Same as sample_batch, but builds the cost matrices with torch on `device` (e.g. the GPU).
+        Building the cost matrices (B*N*N lookups into the APSP matrix) is the expensive part of
+        data generation; on the GPU it is fast and runs asynchronously, overlapped with training.
+        The random numbers are still drawn with self.rng (numpy) in the same order as in sample_batch,
+        so the same seed gives the same instances on every device.
+        Outputs (torch tensors on `device`):
+            edge_indices: LongTensor (batch_size, num_locations)
+            ts: FloatTensor (batch_size, num_locations)
+            demands: LongTensor (batch_size, num_locations)
+            cost_matrices: FloatTensor (batch_size, num_locations, num_locations), float32
+        """
+        device = torch.device(device)
+        tables = self._tables_on(device)
+        dtype = tables['dtype']
+
+        # 1. Random draws on the CPU (small: batch_size x num_locations), same order as in sample_batch
+        edge_np = self.rng.choice(self.num_edges, size=(batch_size, num_locations), replace=True)
+        ts_np = self.rng.random((batch_size, num_locations))
+        demands_np = self.rng.integers(1, self.max_demand + 1, size=(batch_size, num_locations))
+        demands_np[:, 0] = 0 # depot has zero demand
+
+        edge_indices = torch.as_tensor(edge_np, dtype=torch.long).to(device)
+        ts = torch.as_tensor(ts_np, dtype=dtype).to(device)
+        demands = torch.as_tensor(demands_np, dtype=torch.long).to(device)
+
+        # 2. Build cost matrix on the device (same steps as in sample_batch)
+        u = tables['u_idx'][edge_indices]
+        v = tables['v_idx'][edge_indices]
+        costs = tables['edge_costs'][edge_indices]
+        cost_to_v = (1 - ts) * costs   # Shape: (batch_size, num_locations)
+        cost_from_u = ts * costs       # Shape: (batch_size, num_locations)
+        node_to_node = tables['apsp'][v[:, :, None], u[:, None, :]] # Shape: (batch_size, N, N)
+        cost_matrices = cost_to_v[:, :, None] + node_to_node + cost_from_u[:, None, :]
+
+        # 3. Same-edge shortcut
+        same_edge_mask = edge_indices[:, :, None] == edge_indices[:, None, :]
+        t_diff = ts[:, None, :] - ts[:, :, None]
+        valid_direct_mask = same_edge_mask & (t_diff >= 0)
+        direct_costs = t_diff * costs[:, :, None]
+        cost_matrices = torch.where(valid_direct_mask, direct_costs, cost_matrices)
+
+        # 4. Zero out diagonals
+        diag_idx = torch.arange(num_locations, device=device)
+        cost_matrices[:, diag_idx, diag_idx] = 0.0
+
+        return edge_indices, ts.float(), demands, cost_matrices.float() 
 
