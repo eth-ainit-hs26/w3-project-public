@@ -512,7 +512,7 @@ def plot_actor_dataflow():
         state = box(0.03, y, 0.18, h, "Current state", "current node\nremaining capacity\nvisited customers")
         decoder = box(0.28, y, 0.20, h, "Decoder",
                       "query = [$\\bar{\\mathbf{h}}$, $\\mathbf{h}_{\\mathrm{current}}$, remaining capacity]\n"
-                      "→ one score per node", BLUE)
+                      "→ one score per node\n+ bias from the step costs", BLUE)
         mask = box(0.545, y, 0.15, h, "Mask", "score = −∞ if visited\nor demand too large")
         probs = box(0.755, y, 0.10, h, "Softmax", "probability\nper node")
         action = box(0.905, y, 0.075, h, "Action", "next\nnode")

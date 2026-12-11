@@ -84,6 +84,7 @@ class ACTOR(nn.Module):
         self.batch_s = None         # batch size
         self.encoded_nodes = None   # node embeddings from encoder
         self.encoded_graph = None   # graph embedding (mean of node embeddings)
+        self.cost_norm = None       # per-instance normalized cost matrix, used by the decoder
 
     def reset(self, group_state, group_env):
         '''Reset the actor for a new (initial) group state inside group environment.'''
@@ -96,6 +97,10 @@ class ACTOR(nn.Module):
         )
         # graph embedding; shape = (batch, 1, EMBEDDING_DIM)
         self.encoded_graph = self.encoded_nodes.mean(dim=1, keepdim=True)
+        # cost matrix scaled to [0, 1] per instance; shape = (batch, problem+1, problem+1)
+        # The decoder uses it to see the true cost of each possible next step
+        cost = group_env.cost_matrix.to(self.device)
+        self.cost_norm = cost / cost.amax(dim=(1, 2), keepdim=True).clamp_min(1e-9)
         # reset the node probability calculator with the new node embeddings
         self.node_prob_calculator.reset(self.encoded_nodes)
 
@@ -134,13 +139,26 @@ class ACTOR(nn.Module):
         rem_cap_scaled = remaining_capacity / group_state.vehicle_capacity
         # shape = (batch, group, 1)
 
-        # 3. Calculate action probabilities using the node probability calculator
+        # 3. Gather the step costs for each tour: cost from the current node to every candidate j,
+        # and cost from every candidate j back to the depot
+        current_node = group_state.current_node.to(self.device)
+        num_nodes = self.cost_norm.size(1)
+        cost_from_current = self.cost_norm.gather(
+            dim=1, index=current_node[:, :, None].expand(-1, -1, num_nodes))
+        # shape = (batch, group, problem+1)
+        cost_to_depot = self.cost_norm[:, None, :, 0].expand_as(cost_from_current)
+        # shape = (batch, group, problem+1)
+        step_costs = torch.stack((cost_from_current, cost_to_depot), dim=-1)
+        # shape = (batch, group, problem+1, 2)
+
+        # 4. Calculate action probabilities using the node probability calculator
         # For each tour, the next node probabilities are calculated based on the embedding of
-        # the graph, embeddings of the last visited node, the remaining capacity, and the ninf_mask
-        # which masks out invalid actions
+        # the graph, embeddings of the last visited node, the remaining capacity, the step costs,
+        # and the ninf_mask which masks out invalid actions
         item_select_probabilities = self.node_prob_calculator(self.encoded_graph, 
                                                               encoded_LAST_NODES,
                                                               rem_cap_scaled, 
+                                                              step_costs=step_costs,
                                                               ninf_mask=group_state.ninf_mask.to(self.device))
         # shape = (batch, group, problem+1)
 
@@ -272,6 +290,16 @@ class Next_Node_Probability_Calculator_for_Group(nn.Module):
 
         self.multi_head_combine = nn.Linear(HEAD_NUM * KEY_DIM, EMBEDDING_DIM)
 
+        ### The 2-layer MLP mapping the step costs [c(current->j), c(j->depot)] to a score bias for j.
+        # The last layer starts at zero, so an untrained actor scores exactly as without the bias.
+        self.cost_bias_mlp = nn.Sequential(
+            nn.Linear(2, 16),
+            nn.ReLU(),
+            nn.Linear(16, 1)
+        )
+        nn.init.zeros_(self.cost_bias_mlp[2].weight)
+        nn.init.zeros_(self.cost_bias_mlp[2].bias)
+
         self.k = None  # saved key, for multi-head attention
         self.v = None  # saved value, for multi-head_attention
         self.single_head_key = None  # saved, for single-head attention
@@ -285,10 +313,11 @@ class Next_Node_Probability_Calculator_for_Group(nn.Module):
         self.single_head_key = encoded_nodes.transpose(1, 2)
         # shape = (batch, EMBEDDING_DIM, problem+1)
 
-    def forward(self, input1, input2, remaining_capacity, ninf_mask=None):
+    def forward(self, input1, input2, remaining_capacity, step_costs=None, ninf_mask=None):
         # input1.shape = (batch, 1, EMBEDDING_DIM) # graph embedding
         # input2.shape = (batch, group, EMBEDDING_DIM) # last node embeddings for each tour
         # remaining_capacity.shape = (batch, group, 1) # remaining capacity for each tour
+        # step_costs.shape = (batch, group, problem+1, 2) # [c(current->j), c(j->depot)] for each candidate j
         # ninf_mask.shape = (batch, group, problem+1) # -inf mask for invalid actions
 
         group_s = input2.size(1)
@@ -316,6 +345,11 @@ class Next_Node_Probability_Calculator_for_Group(nn.Module):
         # shape = (batch_s, group, problem+1)
 
         score_clipped = self.LOGIT_CLIPPING * torch.tanh(score_scaled)
+
+        # Add the learned bias from the true step costs (after clipping, so it is not squashed)
+        if step_costs is not None:
+            score_clipped = score_clipped + self.cost_bias_mlp(step_costs).squeeze(-1)
+            # shape = (batch, group, problem+1)
 
         if ninf_mask is None:
             score_masked = score_clipped
